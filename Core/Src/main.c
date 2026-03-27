@@ -26,6 +26,7 @@
 /* USER CODE BEGIN Includes */
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -93,6 +94,11 @@ int main(void)
   MX_TIM3_Init();
   /* USER CODE BEGIN 2 */
   HAL_TIM_PWM_Start(&htim3, TIM_CHANNEL_1);  // 启动 PA6 的硬件 PWM
+  
+  // 测试串口是否能发送
+  char *test_msg = "System Start\r\n";
+  HAL_UART_Transmit(&huart1, (uint8_t*)test_msg, strlen(test_msg), 1000);
+  
   HAL_UART_Receive_IT(&huart1, aRxBuffer, 1); // 启动串口接收
   /* USER CODE END 2 */
 
@@ -148,32 +154,76 @@ void SystemClock_Config(void)
 
 /* USER CODE BEGIN 4 */
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart) {
-    static char msg_buf[10];
+    // 缓冲区只需要存3个数字 + 1个结束符 '\0'
+    static char msg_buf[4]; 
     static uint8_t i = 0;
+    static uint8_t pwm_mode = 0;
     
     if(huart->Instance == USART1) {
         uint8_t data = aRxBuffer[0];
+        
+        // 回显字符 (建议将超时时间缩短至10ms，减轻中断阻塞)
+        HAL_UART_Transmit(&huart1, &data, 1, 10);
 
-        // 逻辑：'1'全亮，'0'熄灭，'P数字'调光
-        if(data == '1') {
-            __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, 1000); 
-        } else if(data == '0') {
-            __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, 0);
-        } else if(data == 'P' || data == 'p') {
-            i = 0; 
-        } else if(data >= '0' && data <= '9') {
-            if(i < 5) msg_buf[i++] = data;
-        } else if(data == '\n' || data == '\r') {
-            if(i > 0) {
+        // 1. 结束符处理：执行 PWM 调节
+        if(data == '\r' || data == '\n') {
+            if(pwm_mode == 1 && i > 0) {
                 msg_buf[i] = '\0';
                 int val = atoi(msg_buf);
+                
+                // 限制边界值
                 if(val > 100) val = 100;
-                // 核心：PA6 硬件会自动根据这个值改变亮度
-                __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, val * 10); 
-                i = 0;
+                if(val < 0) val = 0;
+                
+                __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, val * 10);
+                
+                char response[30];
+                int len = sprintf(response, "\r\nPWM=%d%%\r\n", val);
+                HAL_UART_Transmit(&huart1, (uint8_t*)response, len, 50);
+            }
+            // 指令结束，复位状态
+            i = 0;
+            pwm_mode = 0;
+        }
+        
+        // 2. 模式切换：进入 PWM 输入模式
+        else if(data == 'P' || data == 'p') {
+            i = 0;
+            pwm_mode = 1;
+        }
+        
+        // 3. 数字接收：在 PWM 模式下缓存数字
+        else if(pwm_mode == 1 && data >= '0' && data <= '9') {
+            if(i < 3) {
+                msg_buf[i++] = data;
             }
         }
-        // 记得重新开启接收，否则只会响应一次
+        
+        // 4. 快捷指令：非 PWM 模式下处理 '1' 和 '0'
+        else if(pwm_mode == 0) {
+            if(data == '1') {
+                __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, 1000); 
+                char *msg = "\r\nLED ON\r\n";
+                HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 50);
+            } 
+            else if(data == '0') {
+                __HAL_TIM_SET_COMPARE(&htim3, TIM_CHANNEL_1, 0);
+                char *msg = "\r\nLED OFF\r\n";
+                HAL_UART_Transmit(&huart1, (uint8_t*)msg, strlen(msg), 50);
+            }
+            else {
+                // 输入其他字符，重置状态
+                i = 0;
+                pwm_mode = 0;
+            }
+        }
+        else {
+            // 异常兜底，重置状态
+            i = 0;
+            pwm_mode = 0;
+        }
+        
+        // 统一在最后重新开启接收中断，绝不漏掉
         HAL_UART_Receive_IT(&huart1, aRxBuffer, 1);
     }
 }
